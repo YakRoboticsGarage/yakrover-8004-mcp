@@ -24,6 +24,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from robots import discover_plugins
 from core.chains import CHAIN_NAMES, DEFAULT_CHAIN
+from core.plugin import build_agent_descriptor
 from core.registration import fix_metadata
 
 parser = argparse.ArgumentParser(description="Fix on-chain metadata for a robot agent")
@@ -46,4 +47,5 @@ if args.robot not in plugins:
     sys.exit(1)
 
 plugin = plugins[args.robot]()
-fix_metadata(plugin, args.agent_id, chain=args.chain)
+descriptor = build_agent_descriptor(plugin)
+fix_metadata(descriptor, args.agent_id, chain=args.chain)

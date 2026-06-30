@@ -22,7 +22,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from core.chains import CHAIN_NAMES, DEFAULT_CHAIN, get_chain
-from core.discovery import discover_robots
+from core.discovery import discover_robot_by_id, discover_robots
 
 
 def _load_bearer_token() -> str:
@@ -153,6 +153,9 @@ def _add_mcp_servers(robots: list, scope: str, token: str = "") -> None:
 parser = argparse.ArgumentParser(description="Discover robot agents on-chain")
 parser.add_argument("--type", dest="robot_type", help="Filter by robot type (e.g. differential_drive, quadrotor)")
 parser.add_argument("--provider", dest="fleet_provider", help="Filter by fleet provider (e.g. yakrover)")
+parser.add_argument("--agent-id", dest="agent_id", type=int, default=None,
+                    help="Look up a single agent by numeric ID directly on-chain, "
+                         "bypassing the (possibly stale) search index (e.g. --agent-id 5439)")
 parser.add_argument(
     "--chain",
     choices=CHAIN_NAMES,
@@ -172,10 +175,18 @@ args = parser.parse_args()
 _chain_cfg = get_chain(args.chain)
 print(f"Querying ERC-8004 registry on {_chain_cfg['name']} (chain {_chain_cfg['chain_id']})...\n")
 
-robots = discover_robots(robot_type=args.robot_type, fleet_provider=args.fleet_provider, chain=args.chain)
+if args.agent_id is not None:
+    print(f"Direct on-chain lookup for agent {args.agent_id} (bypassing search index)...\n")
+    robot = discover_robot_by_id(args.agent_id, chain=args.chain)
+    robots = [robot] if robot is not None else []
+else:
+    robots = discover_robots(robot_type=args.robot_type, fleet_provider=args.fleet_provider, chain=args.chain)
 
 if not robots:
-    print("No robot agents found.")
+    if args.agent_id is not None:
+        print(f"Agent {args.agent_id} is not registered as a robot on {_chain_cfg['name']}.")
+    else:
+        print("No robot agents found.")
     sys.exit(0)
 
 print(f"Found {len(robots)} robot agent(s):\n")

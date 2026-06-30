@@ -20,6 +20,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from robots import discover_plugins
 from core.chains import CHAIN_NAMES, DEFAULT_CHAIN
+from core.plugin import build_agent_descriptor
 from core.registration import update_robot
 
 parser = argparse.ArgumentParser(description="Update an existing on-chain robot agent")
@@ -42,4 +43,5 @@ if args.robot not in plugins:
     sys.exit(1)
 
 plugin = plugins[args.robot]()
-update_robot(plugin, args.agent_id, chain=args.chain)
+descriptor = build_agent_descriptor(plugin, os.environ["NGROK_DOMAIN"])
+update_robot(descriptor, args.agent_id, chain=args.chain)

@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from robots import discover_plugins
 from core.chains import CHAIN_NAMES, DEFAULT_CHAIN
+from core.plugin import build_agent_descriptor
 from core.registration import register_robot
 
 parser = argparse.ArgumentParser(description="Register a robot plugin on ERC-8004")
@@ -40,4 +41,5 @@ if args.robot not in plugins:
     sys.exit(1)
 
 plugin = plugins[args.robot]()
-register_robot(plugin, chain=args.chain)
+descriptor = build_agent_descriptor(plugin, os.environ["NGROK_DOMAIN"])
+register_robot(descriptor, chain=args.chain)

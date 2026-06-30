@@ -44,26 +44,28 @@ def create_robot_server(plugin: RobotPlugin) -> FastMCP:
 
 
 def create_fleet_server(
+    plugins: dict[str, RobotPlugin],
     mounted_robots: dict[str, str] | None = None,
     auction_engine=None,
 ) -> FastMCP:
-    """Create the fleet orchestrator MCP server (discovery + lifecycle).
+    """Create the fleet orchestrator MCP server (local discovery + lifecycle).
 
     Args:
-        mounted_robots: Map of plugin name → endpoint path, passed to
-                        discovery tools so results include local URLs.
+        plugins: Map of plugin name → instantiated plugin, for local discovery.
+        mounted_robots: Map of plugin name → endpoint path, so discovery results
+                        include each robot's local URL.
     """
     auth = _make_auth()
 
     mcp = FastMCP(
         name="Robot Fleet Orchestrator",
-        instructions="Discover robots on-chain and manage the fleet.",
+        instructions="List robots connected to this gateway and manage the fleet.",
         auth=auth,
     )
 
-    from core.discovery import register_discovery_tools
+    from core.local_discovery import register_local_discovery_tools
 
-    register_discovery_tools(mcp, mounted_robots=mounted_robots)
+    register_local_discovery_tools(mcp, plugins, mounted_robots=mounted_robots)
 
     if auction_engine is not None:
         try:
@@ -127,7 +129,7 @@ def create_gateway(plugins: dict[str, RobotPlugin]) -> FastAPI:
     # Fleet orchestrator (discovery + auction tools)
     from auction.engine import AuctionEngine
     auction_engine = AuctionEngine(plugins, payment_handler=payment_handler)
-    fleet_mcp = create_fleet_server(mounted_robots=mounted_robots, auction_engine=auction_engine)
+    fleet_mcp = create_fleet_server(plugins, mounted_robots=mounted_robots, auction_engine=auction_engine)
     mcp_apps["fleet"] = fleet_mcp.http_app()
 
     @asynccontextmanager

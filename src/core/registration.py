@@ -1,4 +1,9 @@
-"""Generic ERC-8004 on-chain registration and update for robot plugins."""
+"""Generic ERC-8004 on-chain registration and update.
+
+Operates on a plain ``AgentDescriptor`` — it has no knowledge of robot plugins or
+gateway deployment details (public endpoints arrive pre-resolved on the descriptor).
+This is the on-chain layer that moves to ``yakrobot-identity``.
+"""
 
 import os
 
@@ -7,7 +12,7 @@ from agent0_sdk.core.models import EndpointType
 from dotenv import load_dotenv
 
 from core.chains import get_chain
-from core.plugin import RobotPlugin
+from core.descriptor import AgentDescriptor
 
 load_dotenv()
 
@@ -38,29 +43,17 @@ def _make_sdk(*, ipfs: bool = False, chain: str | None = None) -> SDK:
     return SDK(**kwargs)
 
 
-def _mcp_url(url_prefix: str) -> str:
-    """Build the public MCP endpoint URL for a robot."""
-    ngrok_domain = os.environ["NGROK_DOMAIN"]
-    return f"https://{ngrok_domain}/{url_prefix}/mcp"
-
-
-def _fleet_url() -> str:
-    """Build the public fleet MCP endpoint URL."""
-    ngrok_domain = os.environ["NGROK_DOMAIN"]
-    return f"https://{ngrok_domain}/fleet/mcp"
-
-
-def _build_metadata(meta) -> dict:
+def _build_metadata(d: AgentDescriptor) -> dict:
     """Build the flat metadata dict stored in the IPFS agent card.
 
-    Always includes the four base keys. When the plugin opts into the
-    marketplace (``meta.bidding_terms is not None``), three additional
-    bidding-terms keys are appended as flat strings so any client can
-    read them without fetching the full dataclass.
+    Always includes the four base keys. When the descriptor opts into the
+    marketplace (``bidding_terms is not None``), three additional bidding-terms
+    keys are appended as flat strings so any client can read them without fetching
+    the full structure.
 
     ``task_categories`` uses the marketplace vocabulary (``env_sensing``,
-    ``visual_inspection``) — internal names (``sensor_reading``,
-    ``camera``) are translated on write, parsed back on discovery read.
+    ``visual_inspection``) — internal names (``sensor_reading``, ``camera``) are
+    translated on write, parsed back on discovery read.
     """
     _category_map = {
         "sensor_reading": "env_sensing",
@@ -68,70 +61,77 @@ def _build_metadata(meta) -> dict:
     }
     metadata: dict = {
         "category": "robot",
-        "robot_type": meta.robot_type,
-        "fleet_provider": meta.fleet_provider,
-        "fleet_domain": meta.fleet_domain,
+        "robot_type": d.robot_type,
+        "fleet_provider": d.fleet_provider,
+        "fleet_domain": d.fleet_domain,
     }
-    terms = meta.bidding_terms
+    terms = d.bidding_terms
     if terms is not None:
-        # dict.fromkeys preserves order and de-duplicates in case a plugin
+        # dict.fromkeys preserves order and de-duplicates in case a descriptor
         # mixes internal and marketplace vocabulary in accepted_task_types.
-        categories = ",".join(dict.fromkeys(_category_map.get(t, t) for t in terms.accepted_task_types))
+        accepted = terms.get("accepted_task_types", [])
+        categories = ",".join(dict.fromkeys(_category_map.get(t, t) for t in accepted))
         # "usd" → "usd,usdc"; "usdc" → "usdc" (already the preferred currency)
-        accepted_currencies = terms.currency if terms.currency == "usdc" else f"{terms.currency},usdc"
+        currency = terms.get("currency", "usd")
+        accepted_currencies = currency if currency == "usdc" else f"{currency},usdc"
         metadata.update({
-            "min_bid_price": str(terms.min_price_cents),
+            "min_bid_price": str(terms["min_price_cents"]),
             "accepted_currencies": accepted_currencies,
             "task_categories": categories,
         })
     return metadata
 
 
-def register_robot(plugin: RobotPlugin, chain: str | None = None) -> None:
-    """Register a robot plugin on ERC-8004.
+def register_robot(descriptor: AgentDescriptor, chain: str | None = None) -> None:
+    """Register an agent on ERC-8004.
 
-    Reads SIGNER_PVT_KEY, PINATA_JWT, and NGROK_DOMAIN from the environment.
-    RPC_URL is optional — if unset, the selected chain's default public RPC
-    is used. Uploads metadata to IPFS via Pinata, then submits the
-    registration transaction and waits for it to be mined.
+    Reads SIGNER_PVT_KEY and PINATA_JWT from the environment. RPC_URL is optional —
+    if unset, the selected chain's default public RPC is used. Uploads metadata to
+    IPFS via Pinata, then submits the registration transaction and waits for it to
+    be mined.
 
     Args:
-        plugin: Robot plugin to register.
-        chain: Chain name (e.g. ``"base-mainnet"``). Defaults to the
-               ``CHAIN`` env var or ``eth-sepolia``.
+        descriptor: The agent descriptor (name, classification, endpoints, tools,
+                    bidding terms). Public endpoints must already be resolved.
+        chain: Chain name (e.g. ``"base-mainnet"``). Defaults to the ``CHAIN`` env
+               var or ``eth-sepolia``.
     """
-    meta = plugin.metadata()
     sdk = _make_sdk(ipfs=True, chain=chain)
-    mcp_endpoint = _mcp_url(meta.url_prefix)
 
     agent = sdk.createAgent(
-        name=meta.name,
-        description=meta.description,
-        image=meta.image or "",
+        name=descriptor.name,
+        description=descriptor.description,
+        image=descriptor.image or "",
     )
 
     # auto_fetch=False: the SDK's EndpointCrawler doesn't support MCP
     # streamable-http transport (sends wrong headers, gets 400).
     # We set the tool list manually instead.
-    agent.setMCP(mcp_endpoint, auto_fetch=False)
+    agent.setMCP(descriptor.mcp_endpoint, auto_fetch=False)
 
     mcp_ep = next(ep for ep in agent.registration_file.endpoints if ep.type == EndpointType.MCP)
-    mcp_ep.meta["mcpTools"] = plugin.tool_names()
-    mcp_ep.meta["fleetEndpoint"] = _fleet_url()
+    mcp_ep.meta["mcpTools"] = descriptor.tool_names
+    mcp_ep.meta["fleetEndpoint"] = descriptor.fleet_endpoint
+    # Embed bidding terms in the IPFS card service dict so they are discoverable.
+    # (RegistrationFile.to_dict() omits the top-level metadata field, so
+    # agent.setMetadata() alone is not sufficient to persist these values.)
+    built = _build_metadata(descriptor)
+    for key in ("min_bid_price", "accepted_currencies", "task_categories"):
+        if key in built:
+            mcp_ep.meta[key] = built[key]
 
     agent.setTrust(reputation=True)
     agent.setActive(True)
     agent.setX402Support(False)
 
-    agent.setMetadata(_build_metadata(meta))
+    agent.setMetadata(built)
 
-    fleet_endpoint = _fleet_url()
     chain_cfg = get_chain(chain)
-    print(f"Registering '{meta.name}' on {chain_cfg['name']} (chain {chain_cfg['chain_id']})...")
-    print(f"  MCP endpoint:   {mcp_endpoint}")
-    print(f"  Fleet endpoint: {fleet_endpoint}")
-    print(f"  Tools: {plugin.tool_names()}")
-    print(f"  robot_type={meta.robot_type}, fleet_provider={meta.fleet_provider}, fleet_domain={meta.fleet_domain}")
+    print(f"Registering '{descriptor.name}' on {chain_cfg['name']} (chain {chain_cfg['chain_id']})...")
+    print(f"  MCP endpoint:   {descriptor.mcp_endpoint}")
+    print(f"  Fleet endpoint: {descriptor.fleet_endpoint}")
+    print(f"  Tools: {descriptor.tool_names}")
+    print(f"  robot_type={descriptor.robot_type}, fleet_provider={descriptor.fleet_provider}, fleet_domain={descriptor.fleet_domain}")
     print()
 
     print("Submitting registration transaction...")
@@ -147,23 +147,20 @@ def register_robot(plugin: RobotPlugin, chain: str | None = None) -> None:
     print(f"Agent URI: {reg_file.agentURI}")
 
 
-def update_robot(plugin: RobotPlugin, agent_id: str, chain: str | None = None) -> None:
-    """Update an existing on-chain robot agent.
+def update_robot(descriptor: AgentDescriptor, agent_id: str, chain: str | None = None) -> None:
+    """Update an existing on-chain agent.
 
-    Loads the agent by ID, updates its MCP endpoint, tool list, and metadata
-    from the plugin, re-uploads to IPFS, and submits the update transaction.
-    RPC_URL is optional — if unset, the selected chain's default public RPC
-    is used.
+    Loads the agent by ID, updates its MCP endpoint, tool list, and metadata from
+    the descriptor, re-uploads to IPFS, and submits the update transaction. RPC_URL
+    is optional — if unset, the selected chain's default public RPC is used.
 
     Args:
-        plugin: The robot plugin with current metadata and tool list.
+        descriptor: The agent descriptor with current values (endpoints resolved).
         agent_id: On-chain agent ID (e.g. "11155111:989").
-        chain: Chain name (e.g. ``"base-mainnet"``). Defaults to the
-               ``CHAIN`` env var or ``eth-sepolia``.
+        chain: Chain name (e.g. ``"base-mainnet"``). Defaults to the ``CHAIN`` env
+               var or ``eth-sepolia``.
     """
-    meta = plugin.metadata()
     sdk = _make_sdk(ipfs=True, chain=chain)
-    mcp_endpoint = _mcp_url(meta.url_prefix)
 
     print(f"Loading agent {agent_id}...")
     agent = sdk.loadAgent(agent_id)
@@ -171,18 +168,22 @@ def update_robot(plugin: RobotPlugin, agent_id: str, chain: str | None = None) -
     print(f"  Current MCP endpoint: {agent.mcpEndpoint}")
     print(f"  Current tools: {agent.mcpTools}")
 
-    agent.setMCP(mcp_endpoint, auto_fetch=False)
+    agent.setMCP(descriptor.mcp_endpoint, auto_fetch=False)
 
     mcp_ep = next(ep for ep in agent.registration_file.endpoints if ep.type == EndpointType.MCP)
-    mcp_ep.meta["mcpTools"] = plugin.tool_names()
-    mcp_ep.meta["fleetEndpoint"] = _fleet_url()
+    mcp_ep.meta["mcpTools"] = descriptor.tool_names
+    mcp_ep.meta["fleetEndpoint"] = descriptor.fleet_endpoint
+    built = _build_metadata(descriptor)
+    for key in ("min_bid_price", "accepted_currencies", "task_categories"):
+        if key in built:
+            mcp_ep.meta[key] = built[key]
 
-    agent.setMetadata(_build_metadata(meta))
+    agent.setMetadata(built)
 
-    print(f"\n  Updated MCP endpoint:   {mcp_endpoint}")
-    print(f"  Updated fleet endpoint: {_fleet_url()}")
-    print(f"  Updated tools: {plugin.tool_names()}")
-    print(f"  robot_type={meta.robot_type}, fleet_provider={meta.fleet_provider}, fleet_domain={meta.fleet_domain}")
+    print(f"\n  Updated MCP endpoint:   {descriptor.mcp_endpoint}")
+    print(f"  Updated fleet endpoint: {descriptor.fleet_endpoint}")
+    print(f"  Updated tools: {descriptor.tool_names}")
+    print(f"  robot_type={descriptor.robot_type}, fleet_provider={descriptor.fleet_provider}, fleet_domain={descriptor.fleet_domain}")
 
     print("\nSubmitting update transaction...")
     tx_handle = agent.registerIPFS()
@@ -197,31 +198,30 @@ def update_robot(plugin: RobotPlugin, agent_id: str, chain: str | None = None) -
     print(f"Agent URI: {reg_file.agentURI}")
 
 
-def fix_metadata(plugin: RobotPlugin, agent_id_int: int, chain: str | None = None) -> None:
+def fix_metadata(descriptor: AgentDescriptor, agent_id_int: int, chain: str | None = None) -> None:
     """Fix on-chain metadata for an existing agent.
 
-    Directly sets metadata keys on-chain (without IPFS re-upload).
-    Useful for correcting metadata after registration or migrating from old
-    key names (e.g. agent_type → category). RPC_URL is optional — if unset,
-    the selected chain's default public RPC is used.
+    Directly sets metadata keys on-chain (without IPFS re-upload). Useful for
+    correcting metadata after registration or migrating from old key names (e.g.
+    agent_type → category). RPC_URL is optional — if unset, the selected chain's
+    default public RPC is used.
 
     Args:
-        plugin: The robot plugin with the correct metadata values.
+        descriptor: The descriptor with the correct metadata values.
         agent_id_int: Numeric agent ID on the identity registry.
-        chain: Chain name (e.g. ``"base-mainnet"``). Defaults to the
-               ``CHAIN`` env var or ``eth-sepolia``.
+        chain: Chain name (e.g. ``"base-mainnet"``). Defaults to the ``CHAIN`` env
+               var or ``eth-sepolia``.
     """
-    meta = plugin.metadata()
     sdk = _make_sdk(chain=chain)
 
     expected = {
         "category": b"robot",
-        "robot_type": meta.robot_type.encode(),
-        "fleet_provider": meta.fleet_provider.encode(),
-        "fleet_domain": meta.fleet_domain.encode(),
+        "robot_type": descriptor.robot_type.encode(),
+        "fleet_provider": descriptor.fleet_provider.encode(),
+        "fleet_domain": descriptor.fleet_domain.encode(),
     }
 
-    print(f"Fixing metadata for agent {agent_id_int} ({meta.name})...")
+    print(f"Fixing metadata for agent {agent_id_int} ({descriptor.name})...")
     print()
 
     # Read and fix each key

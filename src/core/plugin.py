@@ -77,3 +77,40 @@ class RobotPlugin(ABC):
         auction as 'failed' rather than crashing.
         """
         return {"success": False, "error": "execute() not implemented for this plugin."}
+
+
+def build_agent_descriptor(plugin: RobotPlugin, ngrok_domain: str = ""):
+    """Map a plugin's ``RobotMetadata`` to an ``AgentDescriptor`` for registration.
+
+    This is the gateway → on-chain seam: it flattens plugin types into the plain
+    descriptor the registration layer consumes. ``ngrok_domain`` resolves the public
+    MCP/fleet endpoints; pass ``""`` when the caller needs only the on-chain metadata
+    fields (e.g. ``fix_metadata``) and not the URLs.
+
+    Imported lazily so serving a plugin does not pull in the registration layer.
+    """
+    from core.descriptor import AgentDescriptor
+
+    meta = plugin.metadata()
+    base = f"https://{ngrok_domain}" if ngrok_domain else ""
+    mcp_endpoint = f"{base}/{meta.url_prefix}/mcp" if base else ""
+    fleet_endpoint = f"{base}/fleet/mcp" if base else ""
+
+    terms = meta.bidding_terms
+    bidding_terms = None if terms is None else {
+        "min_price_cents": terms.min_price_cents,
+        "currency": terms.currency,
+        "accepted_task_types": list(terms.accepted_task_types),
+    }
+    return AgentDescriptor(
+        name=meta.name,
+        description=meta.description,
+        robot_type=meta.robot_type,
+        fleet_provider=meta.fleet_provider,
+        fleet_domain=meta.fleet_domain,
+        image=meta.image,
+        mcp_endpoint=mcp_endpoint,
+        fleet_endpoint=fleet_endpoint,
+        tool_names=plugin.tool_names(),
+        bidding_terms=bidding_terms,
+    )

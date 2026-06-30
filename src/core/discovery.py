@@ -77,6 +77,8 @@ def _fetch_ipfs_mcp_meta(sdk: SDK, agent_id_int: int) -> dict:
         resp.raise_for_status()
         data = resp.json()
         result: dict = {}
+        if data.get("name"):
+            result["name"] = data["name"]
         for svc in data.get("services", []):
             if svc.get("name") == "MCP":
                 result["mcpEndpoint"] = svc.get("endpoint")
@@ -90,6 +92,69 @@ def _fetch_ipfs_mcp_meta(sdk: SDK, agent_id_int: int) -> dict:
     except Exception:
         pass
     return {}
+
+
+def _read_robot_entry(
+    sdk: SDK,
+    agent_id_int: int,
+    *,
+    agent_id_str: str,
+    name: str | None = None,
+    tools: list | None = None,
+) -> dict | None:
+    """Build a discovery entry for one agent from on-chain + IPFS data.
+
+    Returns ``None`` if the agent is not a ``category=robot`` agent. ``name`` and
+    ``tools`` may be passed from a search summary; missing values fall back to the
+    IPFS agent card.
+    """
+    # Only include agents with category=robot
+    meta_category = sdk.identity_registry.functions.getMetadata(agent_id_int, "category").call()
+    if meta_category != b"robot":
+        return None
+
+    rtype = sdk.identity_registry.functions.getMetadata(agent_id_int, "robot_type").call()
+    provider = sdk.identity_registry.functions.getMetadata(agent_id_int, "fleet_provider").call()
+    fleet = sdk.identity_registry.functions.getMetadata(agent_id_int, "fleet_domain").call()
+
+    ipfs_meta = _fetch_ipfs_mcp_meta(sdk, agent_id_int)
+    if not tools:
+        tools = ipfs_meta.get("mcpTools", [])
+
+    entry: dict = {
+        "agent_id": agent_id_str,
+        "name": name or ipfs_meta.get("name") or "",
+        "robot_type": rtype.decode() if rtype else "unknown",
+        "fleet_provider": provider.decode() if provider else "",
+        "fleet_domain": fleet.decode() if fleet else "",
+        "mcp_endpoint": ipfs_meta.get("mcpEndpoint"),
+        "mcp_tools": tools,
+        "fleet_endpoint": ipfs_meta.get("fleetEndpoint"),
+    }
+    if "biddingTerms" in ipfs_meta:
+        entry["bidding_terms"] = ipfs_meta["biddingTerms"]
+    return entry
+
+
+def discover_robot_by_id(agent_id_int: int, chain: str | None = None) -> dict | None:
+    """Look up a single agent directly on-chain by numeric ID.
+
+    Bypasses the (possibly stale) search index — useful right after registration.
+    Returns the same entry shape as ``discover_robots`` items, or ``None`` if the
+    agent is not registered as a ``category=robot`` agent.
+
+    Args:
+        agent_id_int: Numeric agent ID on the identity registry (e.g. 5439).
+        chain: Chain name (e.g. ``"base-mainnet"``). Defaults to the ``CHAIN`` env
+               var or ``eth-sepolia``.
+    """
+    chain_cfg = get_chain(chain)
+    sdk = _get_sdk(chain)
+    return _read_robot_entry(
+        sdk,
+        agent_id_int,
+        agent_id_str=f"{chain_cfg['chain_id']}:{agent_id_int}",
+    )
 
 
 def discover_robots(
@@ -118,44 +183,20 @@ def discover_robots(
         agent_id_str = agent.get("agentId") if isinstance(agent, dict) else agent.agentId
         agent_id_int = int(str(agent_id_str).split(":")[-1])
 
-        # Only include agents with category=robot
-        meta_category = sdk.identity_registry.functions.getMetadata(agent_id_int, "category").call()
-        if meta_category != b"robot":
-            continue
-
-        rtype = sdk.identity_registry.functions.getMetadata(agent_id_int, "robot_type").call()
-        provider = sdk.identity_registry.functions.getMetadata(agent_id_int, "fleet_provider").call()
-        fleet = sdk.identity_registry.functions.getMetadata(agent_id_int, "fleet_domain").call()
-
-        rtype_str = rtype.decode() if rtype else "unknown"
-        provider_str = provider.decode() if provider else ""
-        fleet_str = fleet.decode() if fleet else ""
-
-        if robot_type and rtype_str != robot_type:
-            continue
-        if fleet_provider and provider_str != fleet_provider:
-            continue
-
         name = agent.get("name") if isinstance(agent, dict) else agent.name
         tools = agent.get("mcpTools", []) if isinstance(agent, dict) else getattr(agent, "mcpTools", [])
 
-        ipfs_meta = _fetch_ipfs_mcp_meta(sdk, agent_id_int)
-        if not tools:
-            tools = ipfs_meta.get("mcpTools", [])
-        fleet_endpoint = ipfs_meta.get("fleetEndpoint")
+        entry = _read_robot_entry(
+            sdk, agent_id_int, agent_id_str=agent_id_str, name=name, tools=tools
+        )
+        if entry is None:
+            continue
 
-        entry: dict = {
-            "agent_id": agent_id_str,
-            "name": name,
-            "robot_type": rtype_str,
-            "fleet_provider": provider_str,
-            "fleet_domain": fleet_str,
-            "mcp_endpoint": ipfs_meta.get("mcpEndpoint"),
-            "mcp_tools": tools,
-            "fleet_endpoint": fleet_endpoint,
-        }
-        if "biddingTerms" in ipfs_meta:
-            entry["bidding_terms"] = ipfs_meta["biddingTerms"]
+        if robot_type and entry["robot_type"] != robot_type:
+            continue
+        if fleet_provider and entry["fleet_provider"] != fleet_provider:
+            continue
+
         robots.append(entry)
 
     return robots
